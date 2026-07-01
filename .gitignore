@@ -1,5 +1,7 @@
 data/
 uploads/
+.agentchattr/
+.worktrees/
 .venv/
 __pycache__/
 *.pyc
