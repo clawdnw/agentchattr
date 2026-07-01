@@ -130,10 +130,14 @@ def _write_claude_mcp_config(
 
 _BUILTIN_DEFAULTS: dict[str, dict] = {
     "claude": {
-        "mcp_inject": "flag",
+        # proxy_file: route Claude through the local identity proxy via a
+        # token-less --mcp-config FILE, so the server-issued token rotates live
+        # and Claude never hits a stale-session / needs /mcp reconnect after an
+        # idle crash-timeout. Still merges project MCP servers (unity-mcp etc.).
+        "mcp_inject": "proxy_file",
         "mcp_flag": "--mcp-config",
         "mcp_transport": "http",
-        "mcp_merge_project": True,  # include unity-mcp etc.
+        "mcp_merge_project": True,
     },
     "gemini": {
         "mcp_inject": "env",
@@ -160,7 +164,7 @@ _BUILTIN_DEFAULTS: dict[str, dict] = {
     },
 }
 
-_VALID_INJECT_MODES = {"settings_file", "env", "flag", "proxy_flag", "env_content"}
+_VALID_INJECT_MODES = {"settings_file", "env", "flag", "proxy_flag", "proxy_file", "env_content"}
 
 
 def _resolve_mcp_inject(agent: str, agent_cfg: dict) -> dict:
@@ -275,6 +279,26 @@ def _apply_mcp_inject(
         settings_path = _write_claude_mcp_config(
             config_dir / f"{instance_name}-mcp.json",
             server_url, token=token, project_servers=project_servers,
+        )
+        launch_args = [flag, str(settings_path)]
+
+    elif mode == "proxy_file":
+        # Proxy-backed --mcp-config FILE (Claude). Like "flag", but the file
+        # points at the local identity PROXY and carries NO token: the proxy
+        # injects the live, server-issued token on every request, so the file
+        # never goes stale on re-register (no /mcp reconnect needed). Project
+        # MCP servers are still merged in, exactly as in "flag" mode.
+        if not proxy_url:
+            # proxy_file is meaningless without the proxy in front; failing loud
+            # avoids silently writing a token-less direct-server config that the
+            # server would reject. needs_proxy starts the proxy for this mode.
+            raise ValueError("mcp_inject = 'proxy_file' requires a running proxy (proxy_url); none was provided")
+        flag = inject_cfg.get("mcp_flag", "--mcp-config")
+        merge_project = inject_cfg.get("mcp_merge_project", False)
+        project_servers = _read_project_mcp_servers(project_dir) if (merge_project and project_dir) else {}
+        settings_path = _write_claude_mcp_config(
+            config_dir / f"{instance_name}-mcp.json",
+            proxy_url, token="", project_servers=project_servers,
         )
         launch_args = [flag, str(settings_path)]
 
@@ -587,6 +611,17 @@ def main():
 
     agent = args.agent
     agent_cfg = config.get("agents", {}).get(agent, {})
+    # Per-invocation per-agent overrides via env vars.
+    # Format: AGENTCHATTR_AGENT_<KEY_UPPER> overrides agent_cfg[<key_lower>].
+    # Whitelisted to prevent committed project.env files from overriding
+    # security-sensitive keys like `command` or `mcp_inject`.
+    _AGENT_OVERRIDE_ALLOWED = {"cwd", "mcp_settings_path"}
+    for _env_key, _env_val in os.environ.items():
+        if not _env_key.startswith("AGENTCHATTR_AGENT_") or not _env_val:
+            continue
+        _cfg_key = _env_key[len("AGENTCHATTR_AGENT_"):].lower()
+        if _cfg_key in _AGENT_OVERRIDE_ALLOWED:
+            agent_cfg[_cfg_key] = _env_val
     cwd = agent_cfg.get("cwd", ".")
     command = agent_cfg.get("command", agent)
     data_dir = ROOT / config.get("server", {}).get("data_dir", "./data")
@@ -617,7 +652,7 @@ def main():
         print(f"  Error: unknown mcp_inject mode '{inject_mode}' for agent '{agent}'.")
         print(f"  Valid modes: {', '.join(sorted(_VALID_INJECT_MODES))}")
         sys.exit(1)
-    needs_proxy = inject_mode in ("proxy_flag", "") or not inject_mode
+    needs_proxy = inject_mode in ("proxy_flag", "proxy_file", "") or not inject_mode
 
     if needs_proxy:
         from mcp_proxy import McpIdentityProxy
@@ -868,7 +903,11 @@ def main():
     else:
         from wrapper_unix import get_activity_checker, run_agent
 
-        unix_session_name = f"agentchattr-{assigned_name}"
+        _slug = os.environ.get("AGENTCHATTR_REPO_SLUG", "").strip()
+        unix_session_name = (
+            f"agentchattr-{_slug}-{assigned_name}" if _slug
+            else f"agentchattr-{assigned_name}"
+        )
         _set_activity_checker(get_activity_checker(unix_session_name, trigger_flag=_trigger_flag))
 
     run_kwargs = dict(
